@@ -2,33 +2,60 @@
 # Motion event hook.
 #
 # A motion trigger creates (or extends) an event capture window. The active
-# event receives up to 12 completed 30-second segments immediately before
-# the trigger (pre-roll), then the current segment plus 12 more completed
-# 30-second segments after it (13 post-trigger files total). This guarantees
-# at least six minutes of post-trigger coverage even when motion fires near a
-# segment boundary.
+# event receives the last PRE_ROLL_SEGMENTS completed 30-second segments,
+# up to and including the one that finished just before the trigger, then
+# POST_TRIGGER_SEGMENTS more: the segment that was being recorded when the
+# trigger fired, and the ones after it. Defaults are 12 and 13 (six minutes
+# before, at least six minutes after); both can be changed in
+# /etc/security-cam/storage.conf.
 #
-# Segment files are immutable once closed. We use hard links instead of cp:
-# the saved event gets its own directory entry without copying the video
-# data a second time. Removing the ring's old filename therefore cannot
-# destroy an already-saved event.
+# The ring buffer lives in RAM (/run/security-cam/ring), so segments are
+# COPIED to the recording disk. Nothing reaches the disk unless Motion
+# detects something. Each copy is written under a hidden temporary name and
+# renamed into place, so a segment-*.avi in an event folder is always
+# complete. Event state also lives in RAM: after a reboot or power cut there
+# is no stale "event in progress" left behind to block the next event.
 set -euo pipefail
 
 umask 077
 
 STORAGE_ROOT="/var/lib/security-cam"
-RING_DIR="$STORAGE_ROOT/ring"
-SEGMENT_LIST="$RING_DIR/segments.list"
 SAVED_DIR="$STORAGE_ROOT/saved_events"
-STATE_FILE="$STORAGE_ROOT/.current_event"
-LOCK_FILE="$STORAGE_ROOT/.event.lock"
+RAM_ROOT="/run/security-cam"
+RING_DIR="$RAM_ROOT/ring"
+SEGMENT_LIST="$RING_DIR/segments.list"
+STATE_FILE="$RAM_ROOT/current_event"
+LOCK_FILE="$RAM_ROOT/event.lock"
 PRUNE_SCRIPT="/opt/security-cam/prune-saved-events.sh"
+CONFIG="/etc/security-cam/storage.conf"
 POST_SEGMENTS=13
 PREROLL_SEGMENTS=12
+# The RAM ring lists 13 completed segments; 12 leaves a margin so the oldest
+# pre-roll segment is not rotated out while it is being copied.
+MAX_PREROLL_SEGMENTS=12
+MAX_POST_SEGMENTS=60
 MAX_GRACE_SECONDS=900
 POLL_SECONDS=2
 
 MODE="${1:-}"
+
+# Optional overrides. Read as plain numbers; the file is not executed here.
+config_int() {
+    local key="$1" value
+    [[ -r "$CONFIG" ]] || return 1
+    value="$(sed -n "s/^${key}=\([0-9][0-9]*\)[[:space:]]*\$/\1/p" "$CONFIG" | tail -n 1)"
+    [[ -n "$value" ]] || return 1
+    printf '%d' "$((10#$value))"
+}
+if v="$(config_int PRE_ROLL_SEGMENTS)"; then
+    PREROLL_SEGMENTS="$v"
+fi
+if v="$(config_int POST_TRIGGER_SEGMENTS)"; then
+    POST_SEGMENTS="$v"
+fi
+(( PREROLL_SEGMENTS <= MAX_PREROLL_SEGMENTS )) || PREROLL_SEGMENTS="$MAX_PREROLL_SEGMENTS"
+(( POST_SEGMENTS >= 1 )) || POST_SEGMENTS=1
+(( POST_SEGMENTS <= MAX_POST_SEGMENTS )) || POST_SEGMENTS="$MAX_POST_SEGMENTS"
 
 # Motion hooks must never create event state or recordings on the system
 # disk when the dedicated recording filesystem is missing.
@@ -37,7 +64,12 @@ if ! /usr/bin/mountpoint -q "$STORAGE_ROOT"; then
     exit 1
 fi
 
-mkdir -p "$RING_DIR" "$SAVED_DIR"
+if ! /usr/bin/mountpoint -q "$RAM_ROOT"; then
+    logger -t security-cam -- "RAM buffer $RAM_ROOT is not mounted; ignoring event hook"
+    exit 1
+fi
+
+mkdir -p "$SAVED_DIR"
 exec 9>"$LOCK_FILE"
 
 log_msg() {
@@ -59,27 +91,39 @@ latest_ring_index() {
         | LC_ALL=C sort -n | tail -n 1
 }
 
-link_if_absent() {
-    local src="$1" dest_dir="$2" base
+copy_if_absent() {
+    local src="$1" dest_dir="$2" base tmp
     base="$(basename "$src")"
-    # ln is intentional: the ring and saved-event tree share one filesystem.
-    # An event therefore gets a second directory entry for the same immutable
-    # video inode without copying the video payload again.
-    ln -- "$src" "$dest_dir/$base" 2>/dev/null || true
+    [[ -e "$dest_dir/$base" ]] && return 0
+    tmp="$dest_dir/.$base.part"
+    # The ring may delete its name for this segment while we copy; the
+    # open file stays readable, so the copy still completes.
+    if cp -- "$src" "$tmp" 2>/dev/null; then
+        mv -f -- "$tmp" "$dest_dir/$base"
+    else
+        rm -f -- "$tmp"
+        log_msg "warning: could not copy $base to $dest_dir (disk full or segment already rotated out)"
+    fi
 }
 
-link_preroll() {
+copy_preroll() {
     local dest="$1" base_index="$2"
     local -a candidates
+    (( PREROLL_SEGMENTS > 0 )) || return 0
     mapfile -t candidates < <(
-        list_indices | awk -v base="$base_index" '$1 < base' | tail -n "$PREROLL_SEGMENTS"
+        # Include the base segment itself: it is the last one that finished
+        # before the trigger. (The original code used "< base" here, while
+        # post-trigger collection starts at base + 1, so the 30 seconds right
+        # before every trigger were never saved.)
+        list_indices | awk -v base="$base_index" '$1 <= base' | tail -n "$PREROLL_SEGMENTS"
     )
 
     local idx src
     for idx in "${candidates[@]}"; do
         src="$RING_DIR/segment-${idx}.avi"
-        [[ -f "$src" ]] && link_if_absent "$src" "$dest"
+        [[ -f "$src" ]] && copy_if_absent "$src" "$dest"
     done
+    return 0
 }
 
 write_state() {
@@ -159,7 +203,7 @@ run_worker() {
         target=$((base_num + POST_SEGMENTS))
 
         # FFmpeg's segment list is updated only for completed segments.
-        # Therefore anything present in this list is safe to hard-link; the
+        # Therefore anything present in this list is safe to copy; the
         # currently-open file is not listed yet.
         while read -r idx; do
             [[ -n "$idx" ]] || continue
@@ -167,12 +211,12 @@ run_worker() {
             (( idx_num > base_num && idx_num <= target )) || continue
             src="$RING_DIR/segment-${idx}.avi"
             [[ -f "$src" ]] || continue
-            link_if_absent "$src" "$dest"
+            copy_if_absent "$src" "$dest"
         done < <(list_indices)
 
         post_count="$(find "$dest" -maxdepth 1 -type f -name 'segment-*.avi' -printf '%f\n' \
             | sed -n 's/^segment-\([0-9][0-9]*\)\.avi$/\1/p' \
-            | awk -v base="$base_num" '$1 > base && $1 <= base + 13' | wc -l)"
+            | awk -v base="$base_num" -v n="$POST_SEGMENTS" '$1 > base && $1 <= base + n' | wc -l)"
 
         if (( post_count >= POST_SEGMENTS )); then
             flock -x 9
@@ -231,7 +275,7 @@ case "$MODE" in
             (( new_deadline > deadline )) && deadline="$new_deadline"
             state_base="$STATE_BASE"
             if [[ -n "$BASE" ]]; then
-                link_preroll "$DEST" "$BASE"
+                copy_preroll "$DEST" "$BASE"
                 state_base="$BASE"
             fi
             write_state "$STATE_TS" "$DEST" "$state_base" "$deadline"
@@ -241,7 +285,7 @@ case "$MODE" in
             mkdir -p "$DEST"
             chmod 0700 "$DEST"
             if [[ -n "$BASE" ]]; then
-                link_preroll "$DEST" "$BASE"
+                copy_preroll "$DEST" "$BASE"
                 write_state "$TS" "$DEST" "$BASE" "$new_deadline"
                 log_msg "event $TS started; base=$BASE destination=$DEST"
             else

@@ -30,7 +30,7 @@ MIN_FREE_BYTES=$((MIN_FREE_GIB * 1024 * 1024 * 1024))
 mkdir -p "$SAVED_DIR"
 
 ACTIVE_DEST=""
-STATE_FILE="/var/lib/security-cam/.current_event"
+STATE_FILE="/run/security-cam/current_event"
 if [[ -r "$STATE_FILE" ]]; then
     mapfile -t state < "$STATE_FILE"
     if ((${#state[@]} >= 2)); then

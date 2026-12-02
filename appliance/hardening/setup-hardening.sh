@@ -18,6 +18,8 @@ WG_IF="wg0"
 
 ADMIN_USER="${ADMIN_USER:-${SUDO_USER:-}}"
 CAMERA_DEVICE="${CAMERA_DEVICE:-}"
+# Ceiling for the RAM ring buffer (tmpfs). Only used RAM is consumed.
+RING_RAM_SIZE="${RING_RAM_SIZE:-384M}"
 SSH_MODE="auto"      # auto | lan | lockdown
 LAN_SSH_CIDRS=""
 
@@ -29,6 +31,8 @@ Usage: sudo ./hardening/setup-hardening.sh [options]
                      Default: the user who ran sudo.
   --camera=DEVICE    V4L2 device Motion should open.
                      Default: the first USB webcam under /dev/v4l/by-id.
+  --ring-ram=SIZE    Ceiling for the RAM ring buffer, e.g. 384M or 1G.
+                     Default: 384M (about 225M is used at 720p15).
   --lan-ssh[=CIDR]   Keep SSH reachable from the LAN (CIDR is detected from
                      the default route when omitted; several may be given,
                      comma-separated).
@@ -55,6 +59,7 @@ for arg in "$@"; do
     case "$arg" in
         --admin-user=*) ADMIN_USER="${arg#*=}" ;;
         --camera=*)     CAMERA_DEVICE="${arg#*=}" ;;
+        --ring-ram=*)   RING_RAM_SIZE="${arg#*=}" ;;
         --lan-ssh)      SSH_MODE="lan" ;;
         --lan-ssh=*)    SSH_MODE="lan"; LAN_SSH_CIDRS="${arg#*=}" ;;
         --lockdown)     SSH_MODE="lockdown" ;;
@@ -64,6 +69,7 @@ for arg in "$@"; do
 done
 
 (( EUID == 0 )) || die "Run this script as root (sudo)."
+[[ "$RING_RAM_SIZE" =~ ^[1-9][0-9]*[MG]$ ]] || die "--ring-ram must look like 384M or 1G."
 
 # ---------------------------------------------------------------------------
 # Admin account. Raspberry Pi OS has no fixed default user any more; the
@@ -170,7 +176,6 @@ fi
 echo "== Creating service users/storage =="
 id motion >/dev/null 2>&1 || die "motion user not found after package install"
 install -d -o motion -g motion -m 0750 /var/lib/security-cam
-install -d -o motion -g motion -m 0750 /var/lib/security-cam/ring
 install -d -o motion -g motion -m 0750 /var/lib/security-cam/saved_events
 # Motion writes its own logfile here. Debian's package does not necessarily
 # create this directory with permissions suitable for the motion service.
@@ -186,6 +191,12 @@ if [[ ! -e /etc/security-cam/storage.conf ]]; then
 MAX_EVENT_GIB=8
 MAX_EVENT_AGE_DAYS=14
 MIN_FREE_GIB=2
+
+# Length of each saved event, in 30-second segments.
+# Video kept from before the trigger (0-12; 12 = six minutes):
+PRE_ROLL_SEGMENTS=12
+# Video kept from the trigger onwards (1-60; 13 = at least six minutes):
+POST_TRIGGER_SEGMENTS=13
 STORAGE
 fi
 chmod 0644 /etc/security-cam/storage.conf
@@ -199,7 +210,11 @@ if [[ -z "$CAMERA_DEVICE" ]]; then
         warn "No USB webcam found under /dev/v4l/by-id; falling back to /dev/video0. Plug the camera in and re-run, or pass --camera=DEVICE."
     fi
 fi
-[[ "$CAMERA_DEVICE" =~ ^/dev/[A-Za-z0-9._:/+-]+$ ]] || die "--camera must be a plain /dev path, for example /dev/video0."
+# Webcam names under /dev/v4l/by-id often contain non-ASCII characters
+# (Microsoft's include "®"), so only reject what would break the config:
+# whitespace, and the characters that are special in the sed command below.
+CAMERA_PATH_RE='^/dev/[^[:space:]|&\\]+$'
+[[ "$CAMERA_DEVICE" =~ $CAMERA_PATH_RE ]] || die "--camera must be a /dev path without spaces, for example /dev/video0."
 sed "s|^video_device .*|video_device $CAMERA_DEVICE|" \
     "$PROJECT_ROOT/motion/motion.conf" >"$TMPDIR_RENDER/motion.conf"
 grep -qx "video_device $CAMERA_DEVICE" "$TMPDIR_RENDER/motion.conf" || die "failed to set video_device in motion.conf"
@@ -223,13 +238,43 @@ install -o root -g root -m 0755 "$PROJECT_ROOT/security-cam/security-cam-ssh-con
 # applied to that filesystem. If it is mounted later, re-run the documented
 # storage permission commands after mounting it.
 chown motion:motion /var/lib/security-cam
-chown -R motion:motion /var/lib/security-cam/ring /var/lib/security-cam/saved_events
-chmod 0750 /var/lib/security-cam /var/lib/security-cam/ring /var/lib/security-cam/saved_events
+chown -R motion:motion /var/lib/security-cam/saved_events
+chmod 0750 /var/lib/security-cam /var/lib/security-cam/saved_events
 
 if ! mountpoint -q /var/lib/security-cam; then
     warn "/var/lib/security-cam is not a separate mounted filesystem."
-    warn "The recorder scripts will refuse to write until the recording drive is mounted there."
+    warn "Events will not be saved until the recording drive or image is mounted there."
+else
+    # The pruner deletes events until MIN_FREE_GIB is free. On a filesystem
+    # that is too small for that, every event is deleted as soon as it is
+    # saved, silently.
+    REC_SIZE_GIB=$(( $(df -B1 --output=size /var/lib/security-cam | tail -n 1) / 1073741824 ))
+    MIN_FREE_CFG="$(sed -n 's/^MIN_FREE_GIB=\([0-9][0-9]*\)$/\1/p' /etc/security-cam/storage.conf | tail -n 1)"
+    if (( REC_SIZE_GIB < ${MIN_FREE_CFG:-2} + 2 )); then
+        warn "The recording filesystem is only ${REC_SIZE_GIB} GiB but MIN_FREE_GIB=${MIN_FREE_CFG:-2}; events would be pruned as soon as they are saved."
+        warn "Use a bigger drive/image, or lower MIN_FREE_GIB and MAX_EVENT_GIB in /etc/security-cam/storage.conf."
+    fi
 fi
+
+# ---- RAM ring buffer ----
+# The rolling buffer lives on a tmpfs at /run/security-cam, so idle
+# recording never writes to the SD card or drive. The unit file name must be
+# the escaped mount path.
+RING_MOUNT_UNIT="$(systemd-escape --path --suffix=mount /run/security-cam)"
+sed -e "s|@MOTION_UID@|$(id -u motion)|" \
+    -e "s|@MOTION_GID@|$(id -g motion)|" \
+    -e "s|@RING_RAM_SIZE@|$RING_RAM_SIZE|" \
+    "$PROJECT_ROOT/security-cam/ring-ram.mount" >"$TMPDIR_RENDER/ring-ram.mount"
+if grep -q '@[A-Z_]*@' "$TMPDIR_RENDER/ring-ram.mount"; then
+    die "failed to fill in the RAM ring mount unit"
+fi
+install -o root -g root -m 0644 "$TMPDIR_RENDER/ring-ram.mount" "/etc/systemd/system/$RING_MOUNT_UNIT"
+
+# Earlier versions kept the ring (and event state) on the recording disk.
+# Stop the writer and remove that copy; saved events are separate files.
+systemctl stop segment-ring.service 2>/dev/null || true
+rm -rf -- /var/lib/security-cam/ring
+rm -f -- /var/lib/security-cam/.current_event /var/lib/security-cam/.event.lock
 
 install -o root -g root -m 0644 "$PROJECT_ROOT/security-cam/segment-ring.service" /etc/systemd/system/segment-ring.service
 install -o root -g root -m 0644 "$PROJECT_ROOT/security-cam/prune-saved-events.service" /etc/systemd/system/prune-saved-events.service
@@ -314,7 +359,10 @@ systemctl reload ssh
 
 echo "== Motion / ring services =="
 systemctl daemon-reload
-systemctl enable motion.service segment-ring.service prune-saved-events.timer
+systemctl enable "$RING_MOUNT_UNIT" motion.service segment-ring.service prune-saved-events.timer
+# Re-mount so a changed --ring-ram size applies (the ring is disposable).
+systemctl stop "$RING_MOUNT_UNIT" 2>/dev/null || true
+systemctl start "$RING_MOUNT_UNIT"
 # Restart rather than start: the Debian package starts Motion with its stock
 # configuration as soon as it is installed.
 systemctl restart motion.service
@@ -339,6 +387,8 @@ cat <<INFO
 
 Admin user:  $ADMIN_USER
 Camera:      $CAMERA_DEVICE
+Ring buffer: RAM (/run/security-cam, up to $RING_RAM_SIZE); only motion
+             events are written to /var/lib/security-cam/saved_events
 
 Camera control:
   sudo /usr/local/sbin/security-cam-ctl on

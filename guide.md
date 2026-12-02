@@ -5,7 +5,7 @@ This guide assumes:
 - Raspberry Pi 5 running Raspberry Pi OS Lite (64-bit), the Debian 13 "trixie" based release, with no monitor or keyboard attached
 - Ethernet networking (Wi-Fi also works)
 - Microsoft LifeCam Cinema or another compatible USB UVC camera
-- A dedicated recording drive: USB SSD, USB flash drive, or NVMe on an M.2 HAT
+- Somewhere to keep saved events: either a size-capped image file on the boot microSD (no extra hardware), or a USB SSD/flash drive or NVMe on an M.2 HAT
 - Windows PC used for setup
 - The official 27 W USB-C power supply (a webcam plus a USB drive can exceed the 600 mA USB budget the Pi 5 allows on a 3 A supply)
 
@@ -20,12 +20,14 @@ Boot microSD holds:
  nftables
  security-camera scripts
 
-Recording drive holds:
-/var/lib/security-cam
-which contains the rolling buffer and saved events.
+RAM (/run/security-cam) holds:
+ the rolling buffer: the last few minutes of video, always recording
+
+Recording filesystem (/var/lib/security-cam) holds:
+ saved events only, written when motion is detected
 ```
 
-The recording scripts deliberately refuse to write if `/var/lib/security-cam` is not a mounted filesystem, i.e. if the recording drive is not detected, to prevent recordings from accidentally filling (and wearing out) the boot microSD.
+Continuous recording happens in RAM, so the microSD or drive is written only when motion is detected (about 375 MB per event with the default lengths). The ring writer refuses to run unless its directory is RAM. The event saver refuses to write unless `/var/lib/security-cam` is a separately mounted filesystem, so recordings can never fill up the OS.
 
 **Read this first: there is no serial console to save you.** A headless Pi 5 that firewalls off SSH can only be recovered by plugging in a monitor (micro-HDMI) and USB keyboard. The installer is built around that: SSH from your LAN stays open until WireGuard is proven to work, and only then do you lock it down (step 18).
 
@@ -58,7 +60,7 @@ In [Raspberry Pi Imager](https://www.raspberrypi.com/software/):
 
 Throughout this guide `<user>` means the user name you chose here. There is no default `pi` or `debian` account.
 
-Put the card in the Pi, connect Ethernet, the webcam and the recording drive (use the blue USB 3 ports for the drive), and power it on. The first boot takes a couple of minutes.
+Put the card in the Pi, connect Ethernet, the webcam and the recording drive if you have one (use the blue USB 3 ports for the drive), and power it on. The first boot takes a couple of minutes.
 
 ---
 
@@ -92,14 +94,25 @@ sudo reboot
 
 Open a second SSH session after the reboot. Keep one session open during setup, especially while changing SSH or firewall settings.
 
+**Pasting tip:** when you paste a block of several commands and the first `sudo` asks for your password, the password prompt can swallow the next pasted lines, so they never run. Run `sudo true` first (it just asks for the password), then paste the block.
+
 ---
 
 # 3. Download the Project
 
-Copy the project folder to the Pi. From Windows PowerShell, in the folder that contains `pi5-security-cam`:
+Copy the project to the Pi. If you have it as `pi5-security-cam.zip`, from Windows PowerShell in the folder that contains the zip:
 ```powershell
-scp -i "$env:USERPROFILE\.ssh\pi_security_cam" -r pi5-security-cam <user>@<PI-LAN-IP>:
+scp -i "$env:USERPROFILE\.ssh\pi_security_cam" pi5-security-cam.zip <user>@<PI-LAN-IP>:
 ```
+
+Then on the Pi:
+```bash
+sudo apt install -y unzip
+cd ~
+unzip pi5-security-cam.zip
+```
+
+Unzipping on the Pi keeps the scripts executable. To update to a newer version later, delete the old folder first (`rm -rf ~/pi5-security-cam`); nothing the installer set up lives inside it.
 
 Or, if you have pushed it to your own Git repository:
 ```bash
@@ -136,7 +149,7 @@ sha256sum -c MANIFEST.sha256
 
 All files should report `OK`.
 
-If the scripts were copied through Windows, make sure they are executable:
+If you copied the unzipped folder from Windows instead (`scp -r`), the scripts lose their executable bit; restore it:
 ```bash
 chmod +x appliance/hardening/setup-hardening.sh
 ```
@@ -178,7 +191,56 @@ Do not continue if the camera is not detected. Without a UVC-compatible video so
 
 ---
 
-# 5. Configure the Recording Drive
+# 5. Set Up Storage for Saved Events
+
+Saved events need their own filesystem mounted at `/var/lib/security-cam`. Pick one option:
+
+- **5A: an image file on the microSD.** No extra hardware. Good when the microSD is the Pi's only storage.
+- **5B: a dedicated drive.** A USB SSD or flash drive, or NVMe. Takes the writes off the microSD entirely.
+
+Check what you have:
+```bash
+lsblk -o NAME,SIZE,FSTYPE,LABEL,MOUNTPOINTS
+```
+
+If you only see `mmcblk0` (the microSD), plus `loop0` and `zram0` (swap), use 5A.
+
+---
+
+## 5A. Image File on the microSD
+
+This makes a fixed-size disk image on the microSD and mounts it at `/var/lib/security-cam`. Saved events can never grow past its size, so they cannot fill the OS.
+
+Check free space first:
+```bash
+df -h /
+```
+
+With 20 GB or more available, a 16G image is a good size. With less, use 8G, and lower `MAX_EVENT_GIB` to 4 in `/etc/security-cam/storage.conf` after the installer runs.
+
+```bash
+sudo true
+sudo mkdir -p /srv /var/lib/security-cam
+sudo fallocate -l 16G /srv/security-cam.img
+sudo mkfs.ext4 -F -m 0 -L SECURITY_CAM /srv/security-cam.img
+echo '/srv/security-cam.img /var/lib/security-cam ext4 loop,noatime,nofail 0 0' | sudo tee -a /etc/fstab
+sudo systemctl daemon-reload
+sudo mount -a
+```
+
+Verify:
+```bash
+findmnt /var/lib/security-cam
+df -h /var/lib/security-cam
+```
+
+`findmnt` should show a `/dev/loop…` source, and `df` should show about the size you chose. Do not continue until this is correct. Then skip ahead to step 6.
+
+Each event writes roughly 375 MB with the default lengths, and nothing is written while the scene is quiet, so wear on the card is low. With 16G and `MAX_EVENT_GIB=8`, about 20 events are kept. A busy view (a street, trees in the wind) triggers far more events. If that's the case, shorten events (see Storage Retention in `README.md`), use a high-endurance card, or use option 5B.
+
+---
+
+## 5B. Dedicated Drive
 
 Be careful here. Identify the drives before formatting anything:
 ```bash
@@ -196,7 +258,7 @@ Never blindly copy device names or formatting commands from this guide without v
 
 ---
 
-## 5.1 Format the Drive
+## 5B.1 Format the Drive
 
 If the drive already contains the desired ext4 filesystem, or you have data on it you'd like to save, skip this step.
 
@@ -222,7 +284,7 @@ Copy the UUID.
 
 ---
 
-## 5.2 Configure the Permanent Mount
+## 5B.2 Configure the Permanent Mount
 
 Create the mount point:
 ```bash
@@ -254,8 +316,6 @@ df -h /var/lib/security-cam
 You should see the recording drive, not the microSD root filesystem. Do not continue until this is correct.
 
 `nofail` matters on a headless board: without it, a missing drive would stop the Pi from booting to the point where SSH works.
-
-> No spare drive? You can record to the boot microSD by bind-mounting a directory onto the mount point, which satisfies the "must be a mount point" check: add `/srv/security-cam /var/lib/security-cam none bind,nofail 0 0` to `/etc/fstab` after `sudo mkdir -p /srv/security-cam`. This gives up the protection against filling and wearing the system card, so set `MAX_EVENT_GIB` and `MIN_FREE_GIB` conservatively.
 
 ---
 
@@ -322,6 +382,8 @@ It also creates:
 
 and applies the project's firewall and service configuration.
 
+A lot of package-installation output is normal, including lines such as `wg-quick.target is a disabled or a static unit` and `update-alternatives: using …liblapack…`.
+
 On this first run WireGuard is not set up yet, so the installer finishes in **setup mode**: everything is hardened, except that key-only SSH is still accepted from your LAN subnet. It prints the subnet it detected. If it cannot detect one, pass it yourself:
 ```bash
 sudo ./hardening/setup-hardening.sh --lan-ssh=192.168.1.0/24
@@ -341,14 +403,13 @@ sudo chown motion:motion /var/lib/security-cam
 sudo chmod 750 /var/lib/security-cam
 ```
 
-Create/fix the required directories:
+Create/fix the required directory:
 ```bash
-sudo install -d -o motion -g motion -m 0750 \
-  /var/lib/security-cam/ring
-
 sudo install -d -o motion -g motion -m 0750 \
   /var/lib/security-cam/saved_events
 ```
+
+(The rolling buffer is not on this filesystem; it lives in RAM at `/run/security-cam`.)
 
 Verify Motion can write:
 ```bash
@@ -391,20 +452,26 @@ sudo tail -n 30 /var/log/motion/motion.log
 
 Wait roughly one minute, then inspect:
 ```bash
-sudo ls -lh /var/lib/security-cam/ring
+sudo ls -lh /run/security-cam/ring
 ```
 
-You should begin seeing AVI segment files. Old ones are discarded as new ones arrive (so long as motion was not triggered).
+You should begin seeing AVI segment files, one every 30 seconds: about 15 MB each on a typical scene, less on a plain one. Old ones are discarded as new ones arrive; the ring stops growing at about 14 files.
 
-Check disk usage:
+Confirm it is in RAM and how much it is using:
 ```bash
-df -h /
-df -h /var/lib/security-cam
+findmnt /run/security-cam
+df -h /run/security-cam
+free -h
 ```
 
-The files should be consuming space from the recording drive rather than `/`. The root filesystem should remain essentially unchanged while video is being written.
+`findmnt` should report `tmpfs`. Usage should level off around 225 MB at 720p15, below the 384M cap; if it gets close, re-run the installer with `--ring-ram=512M`. In `free -h` the ring shows up under `shared` and `buff/cache`; the column that matters is `available`, which should stay well above 300 MB. A low `free` figure is normal.
 
-A small amount of temporary variation on `/` is normal, but continuous growth is not. If it grows, stop the camera to avoid filling the microSD:
+Then confirm the disk is quiet while nothing moves:
+```bash
+df -h / /var/lib/security-cam
+```
+
+Neither should grow while the scene is still. If either keeps growing, stop the camera and check what is writing:
 ```bash
 sudo /usr/local/sbin/security-cam-ctl off
 ```
@@ -433,12 +500,19 @@ A triggered event should create a timestamped directory under:
 
 The event collector writes in 30-second segments, so give it a minute or two before assuming it failed.
 
-The preserved segments are initially hard links to completed rolling-buffer files. While the corresponding file still exists in the ring buffer, a link count greater than one is expected:
+Segments are copied out of the RAM buffer as they complete: first up to 12 segments of pre-roll (the six minutes up to the trigger), then 13 more over the following six and a half minutes. Both lengths can be changed in `/etc/security-cam/storage.conf`; see Storage Retention in `README.md`. List them with:
 ```bash
-sudo ls -l /var/lib/security-cam/saved_events/*/*
+sudo ls -l /var/lib/security-cam/saved_events/*/
 ```
 
-After the source ring-buffer entry is eventually removed, the saved event file may correctly show a link count of `1`.
+A hidden `.segment-….avi.part` file may appear briefly while a copy is in progress. Only complete files carry the plain `segment-….avi` name.
+
+The log reports `event … complete: 13 post-trigger segments plus pre-roll` when an event has finished saving. The very first event after the services start may have little or no pre-roll, because the RAM buffer starts empty.
+
+To delete test events (with no event being saved; `pgrep -af save-event` prints nothing):
+```bash
+sudo find /var/lib/security-cam/saved_events -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
+```
 
 ---
 
@@ -463,17 +537,13 @@ Laptop     10.10.10.4
 
 Public keys are safe to share when needed. Private keys and PSKs are not.
 
-Generate the Pi's key pair and one preshared key per client on the Pi:
+Generate the Pi's key pair and one preshared key per client on the Pi. This is a single command, so it is safe to paste:
 ```bash
-sudo -i
-umask 077
-cd /etc/wireguard
-wg genkey | tee pi.key | wg pubkey > pi.pub
-wg genpsk > phone.psk
-wg genpsk > desktop.psk
-wg genpsk > laptop.psk
-exit
+sudo sh -c 'umask 077; cd /etc/wireguard && wg genkey | tee pi.key | wg pubkey > pi.pub && for c in phone desktop laptop; do wg genpsk > "$c.psk"; done'
+sudo ls -l /etc/wireguard
 ```
+
+You should see `pi.key`, `pi.pub`, `phone.psk`, `desktop.psk` and `laptop.psk`, owned by `root` with `-rw-------` permissions.
 
 Each client generates its own key pair in its WireGuard app (or with the same `wg genkey | wg pubkey` commands) and gives you only its public key.
 
@@ -483,12 +553,13 @@ Each client generates its own key pair in its WireGuard app (or with the same `w
 
 Start with the Pi's conf. From `~/pi5-security-cam/appliance`:
 ```bash
-sudo cp wireguard/pi_wg0.conf.example /etc/wireguard/wg0.conf
+sudo install -m 600 wireguard/pi_wg0.conf.example /etc/wireguard/wg0.conf
 ```
 
-Secure it:
+Display the values you'll paste in:
 ```bash
-sudo chmod 600 /etc/wireguard/wg0.conf
+sudo cat /etc/wireguard/pi.key        # the Pi's private key
+sudo cat /etc/wireguard/desktop.psk   # one preshared key per client
 ```
 
 Edit:
@@ -526,15 +597,20 @@ The Pi receives each client's **public** key. Don't put a client's private key o
 
 Remove the `[Peer]` blocks you are not using; `wg-quick` will not start with placeholder keys left in the file.
 
+Every key must sit on the same line as its `=`. If a pasted key lands on the next line, `wg-quick` fails with `Line unrecognized: 'PresharedKey='`. To check the file without printing whole secrets:
+```bash
+sudo sed -E 's/^(PrivateKey|PresharedKey|PublicKey)[[:space:]]*=[[:space:]]*(.{4}).*/\1 = \2…/' /etc/wireguard/wg0.conf
+```
+
 ---
 
 # 14. Client WireGuard Configuration
 
 Each client gets:
 ```text
-Its own private key
+Its own private key (the Windows WireGuard app generates the key pair when you add an empty tunnel)
 The Pi's public key (sudo cat /etc/wireguard/pi.pub)
-Its own PSK shared with the Pi
+Its own PSK, the same value as in the Pi's wg0.conf (sudo cat /etc/wireguard/<client>.psk)
 The Pi endpoint; for a LAN connection, the LAN IP can be used (recommended for initial setup).
 ```
 
@@ -622,6 +698,15 @@ And SSH through the tunnel:
 ssh -i "$env:USERPROFILE\.ssh\pi_security_cam" <user>@10.10.10.1
 ```
 
+Use whichever key file you log in with; `pi_security_cam` is just the name suggested in step 1.
+
+If SSH warns `REMOTE HOST IDENTIFICATION HAS CHANGED`, your PC remembers another machine at `10.10.10.1` (for example an earlier camera that used the same VPN address). Check that the fingerprint in the warning matches the Pi's own, from your LAN session:
+```bash
+ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub
+```
+
+If it matches, forget the old entry on the PC with `ssh-keygen -R 10.10.10.1` and connect again. If it does not match, stop and find out why before going further.
+
 If the tunnel works over LAN but not from cellular/off-LAN, WireGuard itself is probably configured correctly. Check the public endpoint, router UDP forwarding, upstream NAT, or CGNAT. Make router changes as necessary, just don't expose more than you need to.
 
 ---
@@ -641,6 +726,8 @@ Host pi-cam
     IdentityFile ~/.ssh/pi_security_cam
     PasswordAuthentication no
 ```
+
+Set `IdentityFile` to the private key you actually log in with. `no such identity` followed by `Permission denied (publickey)` means this line names a file that does not exist.
 
 Then test, with the VPN connected:
 ```powershell
@@ -777,9 +864,10 @@ sudo wg show
 systemctl --no-pager --full status motion segment-ring
 ```
 
-Verify new rolling-buffer files are appearing:
+Verify the RAM buffer was re-created and new segments are appearing (it starts empty after every boot):
 ```bash
-sudo ls -lh /var/lib/security-cam/ring
+findmnt /run/security-cam
+sudo ls -lh /run/security-cam/ring
 ```
 
 Test the stream again, on a browser. `http://10.10.10.1:8081/`
@@ -788,37 +876,41 @@ A Pi 5 has no clock battery unless you fit one, so after a power cut it has the 
 
 ---
 
-# 24. Critical Missing-Drive Test
+# 24. Critical Missing-Storage Test
 
-The project is specifically designed not to silently fall back to the boot microSD.
+The project is specifically designed not to silently fall back to the OS filesystem.
 
-A useful final test is to shut down, unplug the recording drive, and boot without it.
+Simulate missing storage. With a drive (5B), shut down, unplug it, and boot without it. With an image file (5A), just unmount it:
+```bash
+sudo umount /var/lib/security-cam
+```
 
 Check:
 ```bash
 findmnt /var/lib/security-cam
 ```
 
-If the drive is absent, it should not report a mounted recording filesystem. The recording scripts should refuse to write.
+It should not report a mounted recording filesystem.
 
-Check:
+The live stream and RAM buffer keep running, but events are not saved. Move in front of the camera, then check:
 ```bash
-systemctl status segment-ring
-journalctl -u segment-ring -n 50 --no-pager
+journalctl -t security-cam -n 20 --no-pager
 ```
 
-The microSD root filesystem should not begin filling with video files.
-
-Before recording again, plug the drive back in and verify:
+Expect `recording storage is not mounted at /var/lib/security-cam; ignoring event hook`. Check that no video files landed on the OS:
 ```bash
-sudo mount -a
+sudo ls -la /var/lib/security-cam
+```
+
+It should be empty.
+
+Before recording again, plug the drive back in (5B only), then mount and verify:
+```bash
+sudo mount /var/lib/security-cam
 findmnt /var/lib/security-cam
 ```
 
-Then restart the camera services:
-```bash
-sudo /usr/local/sbin/security-cam-ctl restart
-```
+No restart is needed: the RAM buffer kept running, and the next event is saved normally.
 
 ---
 
@@ -855,7 +947,12 @@ echo "=== POWER ==="
 vcgencmd get_throttled
 ```
 
-`throttled=0x0` means the power supply has been adequate since boot.
+`throttled=0x0` means the power supply has been adequate since boot. Anything else points to the power supply. For example, `0x50005` means under-voltage and throttling are happening right now and have happened since boot. Check the input voltage with:
+```bash
+vcgencmd pmic_read_adc EXT5V_V
+```
+
+A healthy supply holds about 5.0 V or more under load. Readings around 4.8 V mean the supply or cable can't keep up: use the official 27 W supply, not a phone charger or a PC's USB-C port.
 
 At this point the Pi and its services should be fully operational.
 

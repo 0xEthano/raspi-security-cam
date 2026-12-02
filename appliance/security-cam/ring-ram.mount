@@ -1,0 +1,26 @@
+# RAM-backed working area for the security camera.
+#
+# setup-hardening.sh installs this as the unit for /run/security-cam (the
+# file name has to be the escaped path, run-security\x2dcam.mount) after
+# filling in the motion user's numeric uid/gid.
+#
+# It holds the rolling 30-second ring buffer and the event state, so normal
+# idle recording never writes to the microSD/drive. Only segments that
+# belong to a motion event are copied to /var/lib/security-cam/saved_events.
+#
+# size= is a ceiling, not a reservation: tmpfs uses only the RAM its files
+# occupy. At 1280x720, 15 fps, stream_quality 60 the ring holds about 14
+# segments of roughly 15 MB on a real scene (~225 MB). Raise the ceiling
+# (--ring-ram) if you raise the resolution, frame rate or stream_quality in
+# motion.conf.
+[Unit]
+Description=RAM buffer for the security-camera ring
+
+[Mount]
+What=tmpfs
+Where=/run/security-cam
+Type=tmpfs
+Options=size=@RING_RAM_SIZE@,mode=0750,uid=@MOTION_UID@,gid=@MOTION_GID@,nosuid,nodev,noexec
+
+[Install]
+WantedBy=multi-user.target

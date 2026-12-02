@@ -1,19 +1,24 @@
 #!/bin/bash
-# Keep a rolling set of immutable 30-second MJPEG segments.
+# Keep a rolling set of immutable 30-second MJPEG segments in RAM.
+#
+# The ring lives on the /run/security-cam tmpfs, so continuous recording
+# never writes to the microSD card or recording drive. save-event.sh copies
+# segments to disk only when Motion detects something.
 #
 # Motion remains the only process that opens /dev/video0. ffmpeg only reads
 # Motion's local multipart-MJPEG stream and remuxes the frames with -c:v copy.
 #
 # IMPORTANT: unlike the previous version, files are never overwritten in
 # place. Each segment gets a unique filename. The cleanup loop only unlinks
-# old, completed segment names; hard links held by an event remain valid.
+# old, completed segment names. A copy in progress keeps reading its
+# segment even if the ring removes the name meanwhile.
 set -euo pipefail
 
 umask 077
 
 STREAM_URL="http://127.0.0.1:8081/"
-STORAGE_ROOT="/var/lib/security-cam"
-RING_DIR="$STORAGE_ROOT/ring"
+RAM_ROOT="/run/security-cam"
+RING_DIR="$RAM_ROOT/ring"
 SEGMENT_SECONDS=30
 KEEP_COMPLETED_SEGMENTS=13
 # Keep one extra filename for the currently-open segment. This gives the
@@ -23,12 +28,13 @@ KEEP_FILENAMES=$((KEEP_COMPLETED_SEGMENTS + 1))
 SEGMENT_LIST="$RING_DIR/segments.list"
 CLEANUP_INTERVAL=5
 
-# Never fall back to the Pi's system disk (the boot microSD) if the dedicated
-# recording filesystem is absent. This check is intentionally inside the script in addition to the
-# systemd mount condition so manual execution is protected too.
-if ! /usr/bin/mountpoint -q "$STORAGE_ROOT"; then
-    logger -t security-cam -- "recording storage is not mounted at $STORAGE_ROOT; refusing to start ring writer"
-    echo "ERROR: $STORAGE_ROOT is not a mount point; refusing to write to the system disk." >&2
+# The whole point of the RAM ring is that idle recording never touches the
+# SD card. Refuse to run unless the ring directory really is on a tmpfs.
+# This check is intentionally inside the script in addition to the systemd
+# mount dependency so manual execution is protected too.
+if ! /usr/bin/mountpoint -q "$RAM_ROOT" || [[ "$(stat -f -c %T "$RAM_ROOT")" != "tmpfs" ]]; then
+    logger -t security-cam -- "$RAM_ROOT is not a mounted tmpfs; refusing to start ring writer"
+    echo "ERROR: $RAM_ROOT is not a mounted tmpfs; refusing to write the ring buffer to disk." >&2
     exit 1
 fi
 
