@@ -16,6 +16,13 @@ case "${1:-}" in
     status)
         printf 'motion: %s\n' "$(/usr/bin/systemctl is-active motion.service || true)"
         printf 'segment-ring: %s\n' "$(/usr/bin/systemctl is-active segment-ring.service || true)"
+        if /usr/bin/mountpoint -q /run/security-cam; then
+            printf 'ring buffer (RAM): %s used of %s\n' \
+                "$(df -h --output=used /run/security-cam | tail -n 1 | tr -d ' ')" \
+                "$(df -h --output=size /run/security-cam | tail -n 1 | tr -d ' ')"
+        else
+            printf 'ring buffer (RAM): not mounted\n'
+        fi
         ;;
     *)
         echo "usage: security-cam-ctl {on|off|restart|status}" >&2
