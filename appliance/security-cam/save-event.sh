@@ -15,6 +15,12 @@
 # renamed into place, so a segment-*.avi in an event folder is always
 # complete. Event state also lives in RAM: after a reboot or power cut there
 # is no stale "event in progress" left behind to block the next event.
+#
+# Motion also saves one snapshot per Motion event, with a box drawn around
+# what moved, into RAM (target_dir in motion.conf) and calls this script in
+# "picture" mode. The snapshot is filed into the folder that holds that
+# event's footage as trigger-<start time>.jpg, or deleted if the event is
+# not being saved.
 set -euo pipefail
 
 umask 077
@@ -26,6 +32,13 @@ RING_DIR="$RAM_ROOT/ring"
 SEGMENT_LIST="$RING_DIR/segments.list"
 STATE_FILE="$RAM_ROOT/current_event"
 LOCK_FILE="$RAM_ROOT/event.lock"
+# Motion writes trigger snapshots here (target_dir in motion.conf).
+SNAPSHOT_DIR="$RAM_ROOT/snapshots"
+SNAPSHOT_NAME_RE='^trigger-([0-9]{8}-[0-9]{6})\.(jpg|webp|ppm)$'
+# Which event folder each Motion event's snapshot belongs in.
+TRIGGER_DIR="$RAM_ROOT/triggers"
+TRIGGER_NOTE_MAX_AGE_MINUTES=1440
+SNAPSHOT_WAIT_SECONDS=15
 PRUNE_SCRIPT="/opt/security-cam/prune-saved-events.sh"
 CONFIG="/etc/security-cam/storage.conf"
 POST_SEGMENTS=13
@@ -57,14 +70,35 @@ fi
 (( POST_SEGMENTS >= 1 )) || POST_SEGMENTS=1
 (( POST_SEGMENTS <= MAX_POST_SEGMENTS )) || POST_SEGMENTS="$MAX_POST_SEGMENTS"
 
+# Print the event timestamp of a trigger snapshot that Motion staged in RAM.
+# Anything else fails, so this script never moves or deletes other files.
+snapshot_ts() {
+    local path="$1"
+    [[ "${path%/*}" == "$SNAPSHOT_DIR" ]] || return 1
+    [[ "${path##*/}" =~ $SNAPSHOT_NAME_RE ]] || return 1
+    printf '%s' "${BASH_REMATCH[1]}"
+}
+
+# When the hook gives up, delete the staged snapshot so it cannot pile up
+# in RAM.
+discard_snapshot() {
+    [[ "$MODE" == "picture" ]] || return 0
+    if snapshot_ts "$1" >/dev/null; then
+        rm -f -- "$1"
+    fi
+    return 0
+}
+
 # Motion hooks must never create event state or recordings on the system
 # disk when the dedicated recording filesystem is missing.
 if ! /usr/bin/mountpoint -q "$STORAGE_ROOT"; then
+    discard_snapshot "${2:-}"
     logger -t security-cam -- "recording storage is not mounted at $STORAGE_ROOT; ignoring event hook"
     exit 1
 fi
 
 if ! /usr/bin/mountpoint -q "$RAM_ROOT"; then
+    discard_snapshot "${2:-}"
     logger -t security-cam -- "RAM buffer $RAM_ROOT is not mounted; ignoring event hook"
     exit 1
 fi
@@ -142,6 +176,33 @@ read_state() {
     STATE_DEST="${STATE[1]}"
     STATE_BASE="${STATE[2]}"
     STATE_DEADLINE="${STATE[3]}"
+}
+
+# Motion names each trigger snapshot after its event's start time (%C), the
+# same timestamp on_event_start passes here. Note which folder that event's
+# footage goes to, so the snapshot can follow it when Motion saves it,
+# possibly minutes later. Notes are tiny, kept in RAM, and dropped after a
+# day if no snapshot claims them.
+remember_trigger() {
+    local ts="$1" dest="$2" tmp
+    [[ "$ts" =~ ^[0-9]{8}-[0-9]{6}$ ]] || return 0
+    mkdir -p "$TRIGGER_DIR"
+    find "$TRIGGER_DIR" -maxdepth 1 -type f -mmin "+$TRIGGER_NOTE_MAX_AGE_MINUTES" -delete 2>/dev/null || true
+    tmp="$TRIGGER_DIR/.$ts.tmp.$$"
+    printf '%s\n' "$dest" > "$tmp"
+    mv -f -- "$tmp" "$TRIGGER_DIR/$ts"
+}
+
+# Optional trigger details passed by on_event_start (%K %L %i %J %D): the
+# centre x and y of the motion box, its width and height, and how many
+# pixels changed.
+describe_trigger() {
+    local v
+    (( $# >= 5 )) || return 1
+    for v in "$1" "$2" "$3" "$4" "$5"; do
+        [[ "$v" =~ ^[0-9]+$ ]] || return 1
+    done
+    printf 'motion centred at x=%s y=%s, box %sx%s px, %s pixels changed' "$1" "$2" "$3" "$4" "$5"
 }
 
 run_worker() {
@@ -259,6 +320,9 @@ run_worker() {
 case "$MODE" in
     start)
         TS="${2:?missing timestamp argument}"
+        if details="$(describe_trigger "${@:3}")"; then
+            log_msg "trigger $TS: $details"
+        fi
         flock -x 9
 
         BASE="$(latest_completed_index || true)"
@@ -267,6 +331,7 @@ case "$MODE" in
 
         if read_state; then
             DEST="$STATE_DEST"
+            remember_trigger "$TS" "$DEST"
             # A later trigger extends the existing capture so another six
             # minutes of post-trigger coverage are retained after that
             # newer trigger. If the ring has not produced a completed
@@ -284,6 +349,7 @@ case "$MODE" in
             DEST="$SAVED_DIR/$TS"
             mkdir -p "$DEST"
             chmod 0700 "$DEST"
+            remember_trigger "$TS" "$DEST"
             if [[ -n "$BASE" ]]; then
                 copy_preroll "$DEST" "$BASE"
                 write_state "$TS" "$DEST" "$BASE" "$new_deadline"
@@ -314,12 +380,49 @@ case "$MODE" in
         log_msg "Motion event ended at $TS; post-trigger collector continues independently"
         ;;
 
+    picture)
+        # Motion saved a trigger snapshot (on_picture_save). File it with
+        # the footage of the event it belongs to.
+        SNAPSHOT="${2:-}"
+        if ! TS="$(snapshot_ts "$SNAPSHOT")"; then
+            log_msg "ignoring picture that is not a staged trigger snapshot: $SNAPSHOT"
+            exit 0
+        fi
+        NAME="${SNAPSHOT##*/}"
+        NOTE="$TRIGGER_DIR/$TS"
+
+        # With picture_output first, Motion saves the snapshot at the same
+        # moment it runs on_event_start, so give that hook a moment to note
+        # where the event is going.
+        for ((i = 0; i < SNAPSHOT_WAIT_SECONDS; i++)); do
+            [[ -f "$NOTE" ]] && break
+            sleep 1
+        done
+
+        flock -x 9
+        DEST=""
+        if [[ -f "$NOTE" ]]; then
+            DEST="$(head -n 1 -- "$NOTE")"
+            rm -f -- "$NOTE"
+        fi
+        if [[ -n "$DEST" && "${DEST%/*}" == "$SAVED_DIR" && -d "$DEST" ]]; then
+            copy_if_absent "$SNAPSHOT" "$DEST"
+            if [[ -f "$DEST/$NAME" ]]; then
+                log_msg "trigger snapshot for $TS saved as $DEST/$NAME"
+            fi
+        else
+            log_msg "no saved event for trigger $TS; snapshot discarded"
+        fi
+        flock -u 9
+        rm -f -- "$SNAPSHOT"
+        ;;
+
     worker)
         run_worker
         ;;
 
     *)
-        echo "usage: save-event.sh start|end [timestamp]" >&2
+        echo "usage: save-event.sh start TIMESTAMP [X Y WIDTH HEIGHT PIXELS] | end | picture FILE" >&2
         exit 2
         ;;
 esac
